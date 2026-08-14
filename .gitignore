@@ -1,0 +1,10 @@
+.agent-handoff/
+.dsh/
+.agents/skills/handoff-codex-to-dsh/
+*.raw.jsonl
+*.rollout.jsonl
+node_modules/
+dist/
+build/
+coverage/
+

@@ -1,0 +1,26 @@
+name: Validate handoff-codex-to-dsh
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node-tests:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Check CLI syntax
+        shell: pwsh
+        run: node --check skills/handoff-codex-to-dsh/scripts/handoff.mjs
+      - name: Run black-box tests
+        shell: pwsh
+        run: node --test skills/handoff-codex-to-dsh/scripts/tests/*.test.mjs

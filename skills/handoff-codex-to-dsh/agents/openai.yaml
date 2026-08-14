@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex to DSH Project Handoff"
+  short_description: "Package unfinished projects so DeepSeek Harness can resume"
+  default_prompt: "Use $handoff-codex-to-dsh to hand off the current unfinished project to DeepSeek Harness."
