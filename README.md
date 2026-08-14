@@ -1,5 +1,7 @@
 # Handoff Codex to DeepSeek Harness
 
+[中文说明](README.zh-CN.md)
+
 `handoff-codex-to-dsh` is a Codex Skill for continuing an unfinished project in a fresh session of the official [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 It packages the project state, verified task evidence, decisions, deferred work, portable rules, compatible Agent Skills, environment requirements, and a sanitized conversation summary. DeepSeek Harness then validates the handoff before starting the first dependency-ready task.
