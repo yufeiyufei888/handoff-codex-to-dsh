@@ -66,7 +66,15 @@
       "required": ["commands", "environment_variables", "mcp_namespaces"],
       "properties": {
         "commands": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
-        "environment_variables": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }, "uniqueItems": true },
+        "environment_variables": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+              { "$ref": "#/$defs/environmentVariableRequirement" }
+            ]
+          }
+        },
         "mcp_namespaces": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
         "services": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
         "devices": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
@@ -147,7 +155,13 @@
         "id": { "$ref": "#/$defs/id" },
         "layer": { "$ref": "#/$defs/verificationLevel" },
         "command": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-        "cwd": { "$ref": "#/$defs/relativePath" },
+        "cwd": {
+          "anyOf": [
+            { "type": "null" },
+            { "const": "." },
+            { "$ref": "#/$defs/relativePath" }
+          ]
+        },
         "expected_exit": { "type": "integer" },
         "safe_auto": { "type": "boolean" },
         "network": { "type": "boolean" },
@@ -192,6 +206,23 @@
         { "type": "string", "minLength": 1 },
         { "type": "object", "minProperties": 1 }
       ]
+    },
+    "environmentVariableRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+        "required_for": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["resume", "verification", "build", "runtime", "deploy", "cloud-write"] }
+        },
+        "required_on_receiver": { "type": "boolean" },
+        "secret": { "type": ["boolean", "null"] },
+        "description": { "type": "string", "minLength": 1 }
+      }
     },
     "verificationLevel": { "enum": ["static", "build", "unit-test", "integration", "runtime", "visual", "device-physical"] }
   }

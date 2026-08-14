@@ -33,6 +33,9 @@ const EVIDENCE_KINDS = new Set(['handoff', 'transcript', 'file', 'git', 'command
 const VERIFICATION_LEVELS = new Set(['static', 'build', 'unit-test', 'integration', 'runtime', 'visual', 'device-physical']);
 const TEXT_LIMIT = 2 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024;
+const JSONL_CHUNK_BYTES = 1024 * 1024;
+const TRANSCRIPT_MAX_LINE_BYTES = 8 * 1024 * 1024;
+const ENVIRONMENT_PHASES = new Set(['resume', 'verification', 'build', 'runtime', 'deploy', 'cloud-write']);
 const SECRET_PATH_RE = /(^|\/)(?:\.env(?:\.[^/]*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|credentials?(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|[^/]+\.(?:pem|p12|pfx|key|keystore|jks))$/i;
 const SECRET_VALUE_PATTERNS = [
   { name: 'openai-style-key', re: /\bsk-[A-Za-z0-9_-]{16,}\b/g },
@@ -173,6 +176,78 @@ function resolveInside(root, relativePath) {
   return resolved;
 }
 
+function normalizeVerificationCwd(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.length === 0) {
+    fail(`Verification cwd must be a relative path, null, or omitted: ${String(value)}`, 'CWD_INVALID');
+  }
+  if (normalizeSlashes(value) === '.') return null;
+  return safeRelative(value);
+}
+
+function resolveVerificationCwd(projectRoot, value) {
+  const relative = normalizeVerificationCwd(value);
+  return relative === null ? path.resolve(projectRoot) : resolveInside(projectRoot, relative);
+}
+
+function normalizeEnvironmentVariableRequirement(entry) {
+  const source = typeof entry === 'string'
+    ? { name: entry, required_for: ['resume'], required_on_receiver: true, secret: null }
+    : entry;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    fail('Environment-variable requirements must be names or objects', 'STATE_INVALID', entry);
+  }
+  const allowed = new Set(['name', 'required_for', 'required_on_receiver', 'secret', 'description']);
+  const unknown = Object.keys(source).filter((key) => !allowed.has(key));
+  if (unknown.length) fail(`Environment-variable requirement has unknown keys: ${unknown.join(', ')}`, 'STATE_INVALID', entry);
+  if (typeof source.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(source.name)) {
+    fail(`Invalid environment-variable name: ${String(source.name)}`, 'STATE_INVALID', entry);
+  }
+  const requiredFor = source.required_for ?? ['resume'];
+  if (!Array.isArray(requiredFor) || requiredFor.length === 0 ||
+      requiredFor.some((phase) => typeof phase !== 'string' || !ENVIRONMENT_PHASES.has(phase))) {
+    fail(`Environment variable ${source.name} has invalid required_for phases`, 'STATE_INVALID', entry);
+  }
+  const requiredOnReceiver = source.required_on_receiver ??
+    requiredFor.some((phase) => ['resume', 'verification', 'build', 'runtime'].includes(phase));
+  if (typeof requiredOnReceiver !== 'boolean') {
+    fail(`Environment variable ${source.name} requires a boolean required_on_receiver`, 'STATE_INVALID', entry);
+  }
+  const secrecy = source.secret ?? null;
+  if (secrecy !== null && typeof secrecy !== 'boolean') {
+    fail(`Environment variable ${source.name} secret must be boolean or null`, 'STATE_INVALID', entry);
+  }
+  if (source.description !== undefined && (typeof source.description !== 'string' || !source.description.trim())) {
+    fail(`Environment variable ${source.name} description must be a non-empty string`, 'STATE_INVALID', entry);
+  }
+  return {
+    name: source.name,
+    required_for: [...new Set(requiredFor)],
+    required_on_receiver: requiredOnReceiver,
+    ['secret']: secrecy,
+    ...(source.description ? { description: source.description } : {}),
+  };
+}
+
+function normalizeStateForExport(state) {
+  const verification = (state.verification || []).map((item) => {
+    const normalized = { ...item };
+    const cwd = normalizeVerificationCwd(item.cwd);
+    if (cwd === null) delete normalized.cwd;
+    else normalized.cwd = cwd;
+    return normalized;
+  });
+  const environment = state.environment_requirements || {};
+  return {
+    ...state,
+    verification,
+    environment_requirements: {
+      ...environment,
+      environment_variables: (environment.environment_variables || []).map(normalizeEnvironmentVariableRequirement),
+    },
+  };
+}
+
 function assertNoCaseCollisions(paths) {
   const seen = new Map();
   for (const entry of paths) {
@@ -200,7 +275,7 @@ async function assertNoSymlinkParents(root, relativePath) {
 function commandLaunch(executable, args) {
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(executable))) {
     const commandProcessor = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
-    return { executable: commandProcessor, args: ['/d', '/s', '/c', executable, ...args] };
+    return { executable: commandProcessor, args: ['/d', '/s', '/c', 'call', executable, ...args] };
   }
   return { executable, args };
 }
@@ -265,10 +340,24 @@ async function walk(root, options = {}) {
     maxDepth = Infinity,
     ignoreDirs = IGNORED_DIRS,
     includeHidden = true,
+    findings = [],
+    tolerateReadErrors = false,
   } = options;
   const output = [];
   async function visit(directory, relative, depth) {
-    const entries = await readdir(directory, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      if (!tolerateReadErrors) throw error;
+      findings.push({
+        path: relative || '.',
+        operation: 'readdir',
+        code: error.code || 'READ_FAILED',
+        message: error.message,
+      });
+      return;
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (!includeHidden && entry.name.startsWith('.')) continue;
@@ -325,8 +414,38 @@ function detectorForFile(name) {
   return null;
 }
 
-async function detectComponents(projectRoot) {
-  const files = await walk(projectRoot, { maxDepth: 5 });
+async function detectComponents(projectRoot, options = {}) {
+  const findings = options.findings || [];
+  let files;
+  const gitRoot = await findGitRoot(projectRoot);
+  if (gitRoot && normalizeComparablePath(gitRoot) === normalizeComparablePath(projectRoot)) {
+    const listed = await git(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], projectRoot, { allowFailure: true });
+    for (const line of listed.stderr.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+      const pathMatch = line.match(/(?:could not open directory|unable to access)\s+['"]?(.+?)['"]?:\s*(.+)$/i);
+      const relative = pathMatch ? normalizeSlashes(pathMatch[1]).replace(/\/$/, '') : '.';
+      const message = pathMatch?.[2] || line;
+      findings.push({
+        path: relative || '.',
+        operation: 'git-ls-files',
+        code: /permission denied/i.test(message) ? 'EACCES' : /operation not permitted/i.test(message) ? 'EPERM' : 'GIT_SCAN_WARNING',
+        message,
+      });
+    }
+    if (listed.code === 0) {
+      files = splitNul(listed.stdout).map((relative) => ({
+        relative: normalizeSlashes(relative),
+        absolute: path.join(projectRoot, relative),
+      }));
+    } else {
+      findings.push({
+        path: '.',
+        operation: 'git-ls-files',
+        code: `EXIT_${listed.code}`,
+        message: 'Git could not enumerate tracked and non-ignored project files.',
+      });
+    }
+  }
+  if (!files) files = await walk(projectRoot, { maxDepth: 5, findings, tolerateReadErrors: true });
   const byRoot = new Map();
   for (const entry of files) {
     const kinds = detectorForFile(path.basename(entry.relative));
@@ -445,23 +564,66 @@ async function resolveSession(projectRoot, selector, options = {}) {
 }
 
 async function snapshotJsonl(file) {
-  const before = await stat(file);
-  const bytes = await readFile(file);
-  const lastLf = bytes.lastIndexOf(0x0a);
-  const cutoff = lastLf >= 0 ? lastLf + 1 : 0;
-  const complete = bytes.subarray(0, cutoff);
-  const after = await stat(file);
-  return {
-    file: path.resolve(file),
-    bytes: complete,
-    cutoff_bytes: cutoff,
-    source_size_before: before.size,
-    source_size_after: after.size,
-    source_mtime_before: before.mtime.toISOString(),
-    source_mtime_after: after.mtime.toISOString(),
-    sha256: sha256Buffer(complete),
-    stable_during_read: before.size === after.size && before.mtimeMs === after.mtimeMs,
-  };
+  const resolved = path.resolve(file);
+  const handle = await open(resolved, 'r');
+  try {
+    const before = await handle.stat();
+    let cutoff = 0;
+    const search = Buffer.allocUnsafe(Math.min(JSONL_CHUNK_BYTES, Math.max(1, before.size)));
+    let end = before.size;
+    while (end > 0) {
+      const start = Math.max(0, end - search.length);
+      const length = end - start;
+      const { bytesRead } = await handle.read(search, 0, length, start);
+      if (bytesRead !== length) fail(`Session changed while locating its cutoff: ${resolved}`, 'SESSION_CHANGED');
+      const lastLf = search.subarray(0, bytesRead).lastIndexOf(0x0a);
+      if (lastLf >= 0) {
+        cutoff = start + lastLf + 1;
+        break;
+      }
+      end = start;
+    }
+
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(Math.min(JSONL_CHUNK_BYTES, Math.max(1, cutoff)));
+    let position = 0;
+    while (position < cutoff) {
+      const wanted = Math.min(chunk.length, cutoff - position);
+      const { bytesRead } = await handle.read(chunk, 0, wanted, position);
+      if (bytesRead === 0) fail(`Session was truncated while hashing its cutoff: ${resolved}`, 'SESSION_CHANGED');
+      hash.update(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    const after = await handle.stat();
+    const pathAfter = await stat(resolved);
+    const sameIdentity = (before.ino === 0 || pathAfter.ino === 0 || before.ino === pathAfter.ino) &&
+      (before.dev === 0 || pathAfter.dev === 0 || before.dev === pathAfter.dev);
+    return {
+      file: resolved,
+      cutoff_bytes: cutoff,
+      source_size_before: before.size,
+      source_size_after: after.size,
+      source_mtime_before: before.mtime.toISOString(),
+      source_mtime_after: after.mtime.toISOString(),
+      sha256: hash.digest('hex'),
+      stable_during_read: sameIdentity && before.size === after.size && before.mtimeMs === after.mtimeMs &&
+        after.size === pathAfter.size && after.mtimeMs === pathAfter.mtimeMs,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function sessionMetaFromSnapshot(snapshot) {
+  const handle = await open(snapshot.file, 'r');
+  try {
+    const length = Math.min(snapshot.cutoff_bytes, 256 * 1024);
+    const probe = Buffer.alloc(length);
+    if (length) await handle.read(probe, 0, length, 0);
+    return sessionMetaFromBuffer(probe);
+  } finally {
+    await handle.close();
+  }
 }
 
 function extractMessageText(record) {
@@ -502,25 +664,72 @@ function sanitizeText(input) {
   return { text: output, findings: [...new Set(findings)] };
 }
 
-function sanitizedTranscript(snapshot) {
-  const lines = snapshot.bytes.toString('utf8').split(/\r?\n/).filter(Boolean);
+async function sanitizedTranscript(snapshot) {
   const seen = new Set();
   const messages = [];
   const findings = new Set();
-  for (const line of lines) {
-    try {
-      const record = JSON.parse(line);
-      const message = extractMessageText(record);
-      if (!message) continue;
-      const clean = sanitizeText(message.text);
-      clean.findings.forEach((item) => findings.add(item));
-      const key = sha256Buffer(Buffer.from(`${message.role}\0${clean.text}`));
-      if (seen.has(key)) continue;
-      seen.add(key);
-      messages.push(`## ${message.role === 'user' ? 'User' : 'Assistant'}\n\n${clean.text}`);
-    } catch {
-      // Raw archive retains malformed lines; working transcript contains valid visible messages only.
+  const handle = await open(snapshot.file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(JSONL_CHUNK_BYTES, Math.max(1, snapshot.cutoff_bytes)));
+    let position = 0;
+    let parts = [];
+    let lineBytes = 0;
+    let oversized = false;
+    const consumeLine = () => {
+      if (oversized) {
+        findings.add('oversized-jsonl-line-omitted');
+      } else if (lineBytes > 0) {
+        let bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
+        if (bytes.length && bytes[bytes.length - 1] === 0x0d) bytes = bytes.subarray(0, bytes.length - 1);
+        if (bytes.length) {
+          try {
+            const record = JSON.parse(bytes.toString('utf8'));
+            const message = extractMessageText(record);
+            if (message) {
+              const clean = sanitizeText(message.text);
+              clean.findings.forEach((item) => findings.add(item));
+              const key = sha256Buffer(Buffer.from(`${message.role}\0${clean.text}`));
+              if (!seen.has(key)) {
+                seen.add(key);
+                messages.push(`## ${message.role === 'user' ? 'User' : 'Assistant'}\n\n${clean.text}`);
+              }
+            }
+          } catch {
+            // The source-private archive retains malformed lines; the working transcript omits them.
+          }
+        }
+      }
+      parts = [];
+      lineBytes = 0;
+      oversized = false;
+    };
+
+    while (position < snapshot.cutoff_bytes) {
+      const wanted = Math.min(chunk.length, snapshot.cutoff_bytes - position);
+      const { bytesRead } = await handle.read(chunk, 0, wanted, position);
+      if (bytesRead === 0) fail(`Archived session ended before its cutoff: ${snapshot.file}`, 'RAW_ARCHIVE_VERIFY_FAILED');
+      let segmentStart = 0;
+      for (let index = 0; index < bytesRead; index += 1) {
+        if (chunk[index] !== 0x0a) continue;
+        if (!oversized && index > segmentStart) {
+          const segment = Buffer.from(chunk.subarray(segmentStart, index));
+          lineBytes += segment.length;
+          if (lineBytes <= TRANSCRIPT_MAX_LINE_BYTES) parts.push(segment);
+          else oversized = true;
+        }
+        consumeLine();
+        segmentStart = index + 1;
+      }
+      if (!oversized && segmentStart < bytesRead) {
+        const segment = Buffer.from(chunk.subarray(segmentStart, bytesRead));
+        lineBytes += segment.length;
+        if (lineBytes <= TRANSCRIPT_MAX_LINE_BYTES) parts.push(segment);
+        else oversized = true;
+      }
+      position += bytesRead;
     }
+  } finally {
+    await handle.close();
   }
   return {
     markdown: `# Sanitized Codex Transcript\n\n${messages.join('\n\n')}\n`,
@@ -531,7 +740,7 @@ function sanitizedTranscript(snapshot) {
 
 async function relatedSessionSnapshots(primaryPath, candidates) {
   const primary = await snapshotJsonl(primaryPath);
-  const primaryMeta = sessionMetaFromBuffer(primary.bytes);
+  const primaryMeta = await sessionMetaFromSnapshot(primary);
   const primaryId = String(primaryMeta.id || primaryMeta.session_id || path.basename(primaryPath, '.jsonl'));
   const selected = [{ id: primaryId, relation: 'primary', snapshot: primary }];
   const selectedIds = new Set([primaryId]);
@@ -557,6 +766,51 @@ async function relatedSessionSnapshots(primaryPath, candidates) {
   return selected;
 }
 
+async function copyFilePrefixAtomic(source, target, cutoff, expectedSha256) {
+  await mkdir(path.dirname(target), { recursive: true });
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const sourceHandle = await open(source, 'r');
+  const targetHandle = await open(temporary, 'wx');
+  const hash = createHash('sha256');
+  let position = 0;
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(JSONL_CHUNK_BYTES, Math.max(1, cutoff)));
+    while (position < cutoff) {
+      const wanted = Math.min(chunk.length, cutoff - position);
+      const { bytesRead } = await sourceHandle.read(chunk, 0, wanted, position);
+      if (bytesRead === 0) fail(`Source session ended before cutoff while archiving: ${source}`, 'SESSION_CHANGED');
+      const bytes = chunk.subarray(0, bytesRead);
+      hash.update(bytes);
+      let written = 0;
+      while (written < bytes.length) {
+        const result = await targetHandle.write(bytes, written, bytes.length - written, position + written);
+        if (result.bytesWritten === 0) fail(`Unable to write raw archive: ${target}`, 'RAW_ARCHIVE_VERIFY_FAILED');
+        written += result.bytesWritten;
+      }
+      position += bytesRead;
+    }
+    await targetHandle.sync();
+  } catch (error) {
+    await targetHandle.close().catch(() => {});
+    await sourceHandle.close().catch(() => {});
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+  await targetHandle.close();
+  await sourceHandle.close();
+  const actualSha256 = hash.digest('hex');
+  if (position !== cutoff || actualSha256 !== expectedSha256) {
+    await rm(temporary, { force: true });
+    fail(`Source session prefix changed while archiving: ${source}`, 'SESSION_CHANGED', {
+      expected_bytes: cutoff,
+      actual_bytes: position,
+      expected_sha256: expectedSha256,
+      actual_sha256: actualSha256,
+    });
+  }
+  await rename(temporary, target);
+}
+
 function privateDataHome(options) {
   if (options['raw-home']) return path.resolve(String(options['raw-home']));
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) return path.join(process.env.LOCALAPPDATA, 'agent-handoffs', 'raw');
@@ -564,9 +818,11 @@ function privateDataHome(options) {
   return path.join(process.env.XDG_DATA_HOME || path.join(homedir(), '.local', 'share'), 'agent-handoffs', 'raw');
 }
 
-async function hardenPrivateDirectory(directory) {
+async function hardenPrivateDirectory(directory, existingFiles = []) {
   const result = { attempted: true, method: process.platform === 'win32' ? 'icacls' : 'chmod-700', ok: false, warning: null };
+  const preexistingProbe = path.join(directory, `.acl-existing-${process.pid}-${randomUUID()}`);
   try {
+    await writeFile(preexistingProbe, 'existing-probe', { flag: 'wx' });
     await chmod(directory, 0o700);
     if (process.platform === 'win32') {
       const identity = await run('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { allowFailure: true });
@@ -574,13 +830,24 @@ async function hardenPrivateDirectory(directory) {
       if (!sid) fail('Unable to determine current Windows user SID', 'ACL_USER_UNKNOWN');
       const acl = await run('icacls.exe', [directory, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`, '/T', '/C'], { allowFailure: true });
       if (acl.code !== 0) fail(acl.stderr.toString('utf8') || 'icacls failed', 'ACL_FAILED');
+      for (const file of [...existingFiles, preexistingProbe]) {
+        const direct = await run('icacls.exe', [file, '/inheritance:r', '/grant:r', `*${sid}:F`, '/C'], { allowFailure: true });
+        if (direct.code !== 0) fail(direct.stderr.toString('utf8') || `icacls failed for ${file}`, 'ACL_FAILED');
+      }
+    } else {
+      for (const file of [...existingFiles, preexistingProbe]) await chmod(file, 0o600);
     }
+    if (await readFile(preexistingProbe, 'utf8') !== 'existing-probe') fail('Unable to read pre-hardening ACL probe', 'ACL_FAILED');
+    for (const file of existingFiles) await sha256File(file);
     const probe = path.join(directory, `.acl-probe-${process.pid}-${randomUUID()}`);
     await writeFile(probe, 'probe', { flag: 'wx' });
+    if (await readFile(probe, 'utf8') !== 'probe') fail('Unable to read post-hardening ACL probe', 'ACL_FAILED');
     await rm(probe, { force: true });
+    await rm(preexistingProbe, { force: true });
     result.ok = true;
   } catch (error) {
     result.warning = error.message;
+    await rm(preexistingProbe, { force: true }).catch(() => {});
   }
   return result;
 }
@@ -593,9 +860,9 @@ async function archiveRawSessions(handoffId, snapshots, options) {
   for (const item of snapshots) {
     const name = `${item.relation}-${item.id.replace(/[^A-Za-z0-9._-]/g, '_')}.jsonl`;
     const target = path.join(root, name);
-    await atomicWrite(target, item.snapshot.bytes);
-    const archived = await readFile(target);
-    if (archived.length !== item.snapshot.cutoff_bytes || sha256Buffer(archived) !== item.snapshot.sha256) {
+    await copyFilePrefixAtomic(item.snapshot.file, target, item.snapshot.cutoff_bytes, item.snapshot.sha256);
+    const archivedInfo = await stat(target);
+    if (archivedInfo.size !== item.snapshot.cutoff_bytes || await sha256File(target) !== item.snapshot.sha256) {
       fail(`Raw archive readback failed for ${item.id}`, 'RAW_ARCHIVE_VERIFY_FAILED');
     }
     files.push({
@@ -607,15 +874,28 @@ async function archiveRawSessions(handoffId, snapshots, options) {
       sha256: item.snapshot.sha256,
       cutoff_bytes: item.snapshot.cutoff_bytes,
       stable_during_read: item.snapshot.stable_during_read,
+      archive_path: target,
     });
   }
   const acl = process.platform === 'win32' && options['allow-weak-private-archive']
     ? { attempted: false, method: 'weak-permissions-explicitly-accepted', ok: false, warning: 'Windows ACL hardening was explicitly skipped.' }
-    : await hardenPrivateDirectory(root);
+    : await hardenPrivateDirectory(root, files.map((item) => item.archive_path));
   if (!acl.ok && !options['allow-weak-private-archive']) {
     fail(`Private archive ACL hardening failed: ${acl.warning}`, 'ACL_FAILED');
   }
-  await writeJson(path.join(root, 'raw-index.json'), { handoff_id: handoffId, plaintext: true, files, acl });
+  const indexFiles = files.map(({ archive_path: _archivePath, ...item }) => item);
+  await writeJson(path.join(root, 'raw-index.json'), { handoff_id: handoffId, plaintext: true, files: indexFiles, acl });
+  if (!options['allow-weak-private-archive']) {
+    if (process.platform === 'win32') {
+      const identity = await run('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { allowFailure: true });
+      const sid = identity.stdout.toString('utf8').match(/S-\d-(?:\d+-)+\d+/)?.[0];
+      if (!sid) fail('Unable to determine current Windows user SID for raw index', 'ACL_USER_UNKNOWN');
+      const indexAcl = await run('icacls.exe', [path.join(root, 'raw-index.json'), '/inheritance:r', '/grant:r', `*${sid}:F`, '/C'], { allowFailure: true });
+      if (indexAcl.code !== 0) fail(indexAcl.stderr.toString('utf8') || 'raw-index ACL failed', 'ACL_FAILED');
+    } else {
+      await chmod(path.join(root, 'raw-index.json'), 0o600);
+    }
+  }
   return { location: root, plaintext: true, included_in_portable_bundle: false, acl, files };
 }
 
@@ -659,7 +939,8 @@ function defaultState() {
 
 async function loadState(options) {
   if (!options.state) return defaultState();
-  const supplied = JSON.parse(await readFile(path.resolve(String(options.state)), 'utf8'));
+  const suppliedText = await readFile(path.resolve(String(options.state)), 'utf8');
+  const supplied = JSON.parse(suppliedText.replace(/^\uFEFF/, ''));
   const defaults = defaultState();
   return {
     ...defaults,
@@ -677,6 +958,7 @@ async function loadState(options) {
 }
 
 function validateState(state) {
+  state = normalizeStateForExport(state);
   const allowedKeys = new Set([
     'objective', 'in_scope', 'out_of_scope', 'tasks', 'decisions', 'deferrals', 'acceptance',
     'verification', 'instructions', 'skills', 'environment_requirements', 'exact_authorizations', 'limitations',
@@ -757,9 +1039,22 @@ function validateState(state) {
     if (item.command !== undefined && (!Array.isArray(item.command) || item.command.length === 0)) {
       fail(`Verification ${item.id} command must be a non-empty argument array`, 'STATE_INVALID');
     }
+    if (item.command?.some((argument) => typeof argument !== 'string')) {
+      fail(`Verification ${item.id} command arguments must be strings`, 'STATE_INVALID');
+    }
+    normalizeVerificationCwd(item.cwd);
   }
-  for (const key of ['commands', 'environment_variables', 'mcp_namespaces']) {
+  for (const key of ['commands', 'mcp_namespaces']) {
     if (!Array.isArray(state.environment_requirements?.[key])) fail(`environment_requirements.${key} must be an array`, 'STATE_INVALID');
+  }
+  if (!Array.isArray(state.environment_requirements?.environment_variables)) {
+    fail('environment_requirements.environment_variables must be an array', 'STATE_INVALID');
+  }
+  const environmentNames = new Set();
+  for (const requirement of state.environment_requirements.environment_variables) {
+    const normalized = normalizeEnvironmentVariableRequirement(requirement);
+    if (environmentNames.has(normalized.name)) fail(`Environment variable is duplicated: ${normalized.name}`, 'STATE_INVALID');
+    environmentNames.add(normalized.name);
   }
   const harness = state.environment_requirements?.deepseek_harness;
   if (!harness || harness.package !== '@deepseek-ai/dsh') {
@@ -861,12 +1156,12 @@ async function gitState(root) {
   };
 }
 
-async function indexProjectFiles(root, relativePaths = null) {
+async function indexProjectFiles(root, relativePaths = null, options = {}) {
   let paths;
   if (relativePaths) {
     paths = [...new Set(relativePaths.map(normalizeSlashes))];
   } else {
-    paths = (await walk(root)).map((entry) => entry.relative);
+    paths = (await walk(root, options)).map((entry) => entry.relative);
   }
   paths = paths.filter((entry) => entry && !entry.startsWith('.agent-handoff/'));
   assertNoCaseCollisions(paths);
@@ -1090,8 +1385,8 @@ async function captureGitProject(root, packageRoot, state) {
   };
 }
 
-async function captureNonGitProject(root, packageRoot, state) {
-  const fileIndex = await indexProjectFiles(root);
+async function captureNonGitProject(root, packageRoot, state, options = {}) {
+  const fileIndex = await indexProjectFiles(root, null, options);
   const securityFindings = await secretFindings(root, fileIndex);
   const externalSymlinks = unsafeSymlinks(root, fileIndex);
   const sensitivePaths = new Set(securityFindings.map((finding) => finding.path));
@@ -1519,6 +1814,16 @@ function validateManifestShape(manifest) {
     if (component.root !== '.') safeRelative(component.root);
     component.evidence.forEach((entry) => safeRelative(entry));
   }
+  if (project.scan_findings !== undefined) {
+    if (!Array.isArray(project.scan_findings)) fail('project_and_components.scan_findings must be an array', 'MANIFEST_INVALID');
+    for (const finding of project.scan_findings) {
+      requireObject(finding, 'project scan finding');
+      if (finding.path !== '.') safeRelative(finding.path);
+      if (typeof finding.operation !== 'string' || typeof finding.code !== 'string' || typeof finding.message !== 'string') {
+        fail('Project scan finding is incomplete', 'MANIFEST_INVALID', finding);
+      }
+    }
+  }
 
   const projectState = requireObject(manifest.git_or_snapshot_state, 'git_or_snapshot_state');
   if (!['git', 'none'].includes(projectState.vcs)) fail('Unsupported project state kind', 'MANIFEST_INVALID');
@@ -1563,8 +1868,15 @@ function validateManifestShape(manifest) {
   }
 
   const environment = requireObject(manifest.environment_requirements, 'environment_requirements');
-  for (const key of ['commands', 'environment_variables', 'mcp_namespaces']) {
+  for (const key of ['commands', 'mcp_namespaces']) {
     if (!Array.isArray(environment[key])) fail(`environment_requirements.${key} must be an array`, 'MANIFEST_INVALID');
+  }
+  if (!Array.isArray(environment.environment_variables)) fail('environment_requirements.environment_variables must be an array', 'MANIFEST_INVALID');
+  const environmentNames = new Set();
+  for (const entry of environment.environment_variables) {
+    const requirement = normalizeEnvironmentVariableRequirement(entry);
+    if (environmentNames.has(requirement.name)) fail(`Environment variable is duplicated: ${requirement.name}`, 'MANIFEST_INVALID');
+    environmentNames.add(requirement.name);
   }
   const transcript = requireObject(manifest.transcript_and_raw_archive, 'transcript_and_raw_archive');
   safeRelative(transcript.sanitized_path);
@@ -1583,6 +1895,23 @@ function validateManifestShape(manifest) {
   if (!Array.isArray(manifest.limitations)) fail('limitations must be an array', 'MANIFEST_INVALID');
 }
 
+function preflightReceiverSemantics(manifest) {
+  const verification = (manifest.acceptance_and_verification.verification || []).map((item) => ({
+    id: item.id,
+    cwd: normalizeVerificationCwd(item.cwd),
+    command: Array.isArray(item.command) ? item.command.map(String) : null,
+    required_on_receiver: item.required_on_receiver !== false,
+  }));
+  const environmentVariables = (manifest.environment_requirements.environment_variables || [])
+    .map(normalizeEnvironmentVariableRequirement);
+  return {
+    ok: true,
+    verification,
+    environment_variables: environmentVariables,
+    project_scan_findings: manifest.project_and_components.scan_findings || [],
+  };
+}
+
 async function verifyPackage(packageRoot) {
   const root = path.resolve(packageRoot);
   const manifestPath = path.join(root, 'manifest.json');
@@ -1590,6 +1919,7 @@ async function verifyPackage(packageRoot) {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   const lock = JSON.parse(await readFile(lockPath, 'utf8'));
   validateManifestShape(manifest);
+  const receiverPreflight = preflightReceiverSemantics(manifest);
   const failures = [];
   if (lock.schema_version !== 1) failures.push({ path: 'manifest.lock.json', reason: 'unsupported lock schema version' });
   if (!Array.isArray(lock.files)) failures.push({ path: 'manifest.lock.json', reason: 'files must be an array' });
@@ -1631,6 +1961,7 @@ async function verifyPackage(packageRoot) {
     handoff_id: manifest.handoff_id,
     checked_files: (lock.files || []).length + 1,
     failures,
+    receiver_preflight: receiverPreflight,
     manifest,
   };
   return report;
@@ -1652,8 +1983,9 @@ async function addLocalExclude(projectRoot, entries) {
 async function commandInspect(options) {
   const project = path.resolve(String(options.project || process.cwd()));
   const projectRoot = await findGitRoot(project) || project;
+  const scanFindings = [];
   const [components, sessions] = await Promise.all([
-    detectComponents(projectRoot),
+    detectComponents(projectRoot, { findings: scanFindings }),
     findSessionCandidates(projectRoot, options),
   ]);
   let selection;
@@ -1671,7 +2003,14 @@ async function commandInspect(options) {
     project: projectRoot,
     git: Boolean(await findGitRoot(projectRoot)),
     components,
+    scan_findings: scanFindings,
     session_candidates: sessions,
+    session_summary: {
+      count: sessions.length,
+      exact_cwd_count: sessions.filter((candidate) => candidate.score === 100).length,
+      total_bytes: sessions.reduce((sum, candidate) => sum + candidate.bytes, 0),
+      exact_cwd_bytes: sessions.filter((candidate) => candidate.score === 100).reduce((sum, candidate) => sum + candidate.bytes, 0),
+    },
     selection,
   };
 }
@@ -1684,6 +2023,15 @@ async function commandExport(options) {
   if (!['same-machine', 'portable'].includes(mode)) fail(`Unsupported export mode: ${mode}`, 'ARGUMENT_INVALID');
   const state = validateState(await loadState(options));
   assertStructuredStateNoSecrets(state);
+  const scanFindings = [];
+  const components = await detectComponents(projectRoot, { findings: scanFindings });
+  if (scanFindings.length && !options['allow-unreadable']) {
+    fail(
+      'Project scan found unreadable paths. Fix their permissions or rerun with --allow-unreadable to create a blocked diagnostic handoff.',
+      'PROJECT_SCAN_INCOMPLETE',
+      scanFindings,
+    );
+  }
   const handoffId = String(options['handoff-id'] || `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
   let packageRoot;
   if (mode === 'same-machine') packageRoot = path.resolve(String(options.out || path.join(projectRoot, '.agent-handoff')));
@@ -1709,17 +2057,17 @@ async function commandExport(options) {
   if (!options['no-session']) {
     const resolved = await resolveSession(projectRoot, options.session ? String(options.session) : null, options);
     const snapshots = await relatedSessionSnapshots(resolved.primary, resolved.candidates);
-    const transcript = sanitizedTranscript(snapshots[0].snapshot);
-    const raw = await archiveRawSessions(handoffId, snapshots, options);
-    sessionInfo = { primary: resolved.primary, snapshots, transcript, raw };
+    sessionInfo = { ...sessionInfo, primary: resolved.primary, snapshots };
   }
 
-  const components = await detectComponents(projectRoot);
   let projectState;
   if (mode === 'portable') {
     projectState = gitRoot
       ? await captureGitProject(projectRoot, packageRoot, state)
-      : await captureNonGitProject(projectRoot, packageRoot, state);
+      : await captureNonGitProject(projectRoot, packageRoot, state, {
+        findings: scanFindings,
+        tolerateReadErrors: Boolean(options['allow-unreadable']),
+      });
   } else if (gitRoot) {
     const captured = await gitState(projectRoot);
     const tracked = splitNul((await git(['ls-files', '-z'], projectRoot)).stdout);
@@ -1727,9 +2075,15 @@ async function commandExport(options) {
     const { staged_patch: _stagedPatch, working_patch: _workingPatch, ...manifestGitState } = captured;
     projectState = { vcs: 'git', ...manifestGitState, file_index: fileIndex, file_index_count: fileIndex.length, portable_ready: null, portable_blockers: [] };
   } else {
-    const fileIndex = await indexProjectFiles(projectRoot);
+    const fileIndex = await indexProjectFiles(projectRoot, null, {
+      findings: scanFindings,
+      tolerateReadErrors: Boolean(options['allow-unreadable']),
+    });
     projectState = { vcs: 'none', file_index: fileIndex, file_index_count: fileIndex.length, portable_ready: null, portable_blockers: [] };
   }
+
+  const uniqueScanFindings = [...new Map(scanFindings.map((finding) => [canonicalJson(finding), finding])).values()];
+  scanFindings.splice(0, scanFindings.length, ...uniqueScanFindings);
 
   const skills = await auditSkills(projectRoot, state, packageRoot, mode === 'portable');
   if (mode === 'portable') {
@@ -1742,6 +2096,12 @@ async function commandExport(options) {
     })));
   }
   const instructionContext = await collectInstructionContext(projectRoot, state, packageRoot);
+  if (sessionInfo.snapshots.length) {
+    const raw = await archiveRawSessions(handoffId, sessionInfo.snapshots, options);
+    const primaryArchive = raw.files.find((item) => item.relation === 'primary');
+    const transcript = await sanitizedTranscript({ file: primaryArchive.archive_path, cutoff_bytes: primaryArchive.cutoff_bytes });
+    sessionInfo = { ...sessionInfo, transcript, raw };
+  }
   const next = nextActionableTask(state.tasks || []);
   const sourceCutoffs = sessionInfo.snapshots.map((item) => ({
     id: item.id,
@@ -1758,6 +2118,7 @@ async function commandExport(options) {
     ...requiredSkillBlockers.map((skill) => `Required skill ${skill.name} is ${skill.verdict}.`),
     ...(instructionContext.context_conflicts || []).map((conflict) => `Instruction mapping conflict: ${conflict.source} -> ${conflict.receiver}.`),
     ...unstableSnapshots.map((snapshot) => `Session ${snapshot.id} changed while its cutoff was captured.`),
+    ...scanFindings.map((finding) => `Project path ${finding.path} was unreadable during ${finding.operation}: ${finding.code}.`),
     ...(options['no-session'] ? ['No Codex source session was archived.'] : []),
   ];
   const limitations = [
@@ -1793,6 +2154,7 @@ async function commandExport(options) {
       source_root_sha256: sha256Buffer(Buffer.from(normalizeComparablePath(projectRoot))),
       transport: mode,
       components,
+      scan_findings: scanFindings,
       operating_system: platform(),
       node_version: process.version,
       created_at: new Date().toISOString(),
@@ -1839,6 +2201,7 @@ async function commandExport(options) {
     excluded_paths: projectState.excluded_paths || projectState.excluded_sensitive_paths || [],
     security_findings: projectState.security_findings || [],
     conventionally_excluded_directories: projectState.conventionally_excluded_directories || [],
+    scan_findings: scanFindings,
   });
   await mkdir(path.join(packageRoot, 'receiver'), { recursive: true });
   await atomicWrite(path.join(packageRoot, 'receiver', 'FIRST_PROMPT.md'), '继续这个项目。\n');
@@ -1847,6 +2210,11 @@ async function commandExport(options) {
   const globalRules = options['install-global-rules'] && mode === 'same-machine'
     ? await installManagedGlobalRules(packageRoot, options)
     : { installed: false, reason: options['install-global-rules'] ? 'portable-export-defers-global-install-to-receiver' : 'not-requested' };
+
+  const packageVerification = await verifyPackage(packageRoot);
+  if (!packageVerification.ok) {
+    fail('Exported package failed its post-write verification', 'EXPORT_VERIFY_FAILED', packageVerification.failures);
+  }
 
   if (mode === 'same-machine') await addLocalExclude(projectRoot, ['/.agent-handoff/', '/.agents/skills/handoff-codex-to-dsh/']);
   return {
@@ -1860,6 +2228,7 @@ async function commandExport(options) {
     next_task_id: next?.id || null,
     limitations,
     lock_root_digest: lock.root_digest,
+    receiver_preflight: packageVerification.receiver_preflight,
     global_rules: globalRules,
     receiver_skill: receiverSkill,
   };
@@ -2068,7 +2437,7 @@ async function runVerificationCommands(projectRoot, verificationItems) {
       continue;
     }
     const [executable, ...args] = item.command.map(String);
-    const cwd = item.cwd ? resolveInside(projectRoot, item.cwd) : projectRoot;
+    const cwd = resolveVerificationCwd(projectRoot, item.cwd);
     const started = Date.now();
     const result = await run(executable, args, { cwd, allowFailure: true });
     receipts.push({
@@ -2083,10 +2452,49 @@ async function runVerificationCommands(projectRoot, verificationItems) {
   return receipts;
 }
 
+async function executableOnPath(name) {
+  const value = String(name);
+  if (!value) return null;
+  const direct = path.isAbsolute(value) || value.includes('/') || value.includes('\\') ? path.resolve(value) : null;
+  const directories = direct
+    ? ['']
+    : [...new Set(Object.entries(process.env)
+      .filter(([key]) => key.toLowerCase() === 'path')
+      .flatMap(([, entry]) => String(entry || '').split(path.delimiter))
+      .map((entry) => entry.replace(/^"|"$/g, ''))
+      .filter(Boolean))];
+  const extensions = process.platform === 'win32' && path.extname(value) === ''
+    ? [...new Set(String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((entry) => entry.toLowerCase()))]
+    : [''];
+  for (const directory of directories) {
+    for (const extension of extensions) {
+      const candidate = direct ? `${direct}${extension}` : path.resolve(directory, `${value}${extension}`);
+      try {
+        const info = await stat(candidate);
+        if (info.isFile() && (process.platform === 'win32' || (info.mode & 0o111) !== 0)) return candidate;
+      } catch {
+        // Continue through the deterministic PATH candidate list.
+      }
+    }
+  }
+  return null;
+}
+
 async function commandExists(name) {
-  const executable = process.platform === 'win32' ? 'where.exe' : 'which';
-  const result = await run(executable, [name], { allowFailure: true });
-  return result.code === 0;
+  return Boolean(await executableOnPath(name));
+}
+
+async function detectDeepSeekHarnessVersion() {
+  const candidates = process.platform === 'win32' ? ['dsh.cmd', 'dsh.exe', 'dsh'] : ['dsh'];
+  for (const executable of candidates) {
+    const located = await executableOnPath(executable);
+    if (!located) continue;
+    const result = await run(located, ['--version'], { allowFailure: true });
+    const output = `${result.stdout.toString('utf8')}\n${result.stderr.toString('utf8')}`.trim();
+    const version = output.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0] || null;
+    if (result.code === 0 && version) return { version, source: executable, output };
+  }
+  return { version: null, source: null, output: null };
 }
 
 function receiverGate(id, ok, level, evidence, details = {}) {
@@ -2167,7 +2575,8 @@ async function commandResumeCheck(options) {
     { status: parity.status, file_failures: parity.file_failures || [], extra_files: parity.extra_files || [] },
   ));
 
-  const actualComponents = await detectComponents(projectRoot);
+  const receiverScanFindings = [];
+  const actualComponents = await detectComponents(projectRoot, { findings: receiverScanFindings });
   const expectedComponents = manifest.project_and_components.components || [];
   const contextFailures = [];
   for (const item of manifest.instructions_and_memory.project_instructions || []) {
@@ -2216,13 +2625,15 @@ async function commandResumeCheck(options) {
     skillGates.length ? skillGates.map((gate) => `${gate.name}: ${gate.ok ? 'digest-match' : 'missing-or-conflicting'}`) : ['no required Skills'],
     { skills: skillGates },
   ));
-  const componentsMatch = canonicalJson(actualComponents) === canonicalJson(expectedComponents);
+  const sourceScanFindings = manifest.project_and_components.scan_findings || [];
+  const componentsMatch = sourceScanFindings.length === 0 && receiverScanFindings.length === 0 &&
+    canonicalJson(actualComponents) === canonicalJson(expectedComponents);
   gates.push(receiverGate(
     'G7_PROJECT_REDETECTION',
     componentsMatch,
     'static',
     [componentsMatch ? 'receiver component graph matches source detection' : 'receiver component graph drifted'],
-    { expected: expectedComponents, actual: actualComponents },
+    { expected: expectedComponents, actual: actualComponents, source_scan_findings: sourceScanFindings, scan_findings: receiverScanFindings },
   ));
 
   const requiredCommands = (manifest.environment_requirements.commands || []).map((item) => typeof item === 'string' ? item : item.name).filter(Boolean);
@@ -2231,10 +2642,17 @@ async function commandResumeCheck(options) {
   const availableMcp = new Set(String(options['available-mcp'] || '').split(',').map((item) => item.trim()).filter(Boolean));
   const requiredMcp = (manifest.environment_requirements.mcp_namespaces || []).map((item) => typeof item === 'string' ? item : item.name).filter(Boolean);
   const missingMcp = requiredMcp.filter((name) => !availableMcp.has(name));
-  const envMissing = (manifest.environment_requirements.environment_variables || []).filter((name) => !process.env[name]);
+  const environmentRequirements = (manifest.environment_requirements.environment_variables || [])
+    .map(normalizeEnvironmentVariableRequirement);
+  const receiverEnvironmentRequirements = environmentRequirements.filter((item) => item.required_on_receiver);
+  const envMissing = receiverEnvironmentRequirements.filter((item) => !process.env[item.name]).map((item) => item.name);
   const harnessRequirement = manifest.environment_requirements.deepseek_harness || {};
   const expectedHarnessVersion = harnessRequirement.verified_version || null;
-  const actualHarnessVersion = String(options['dsh-version'] || process.env.DSH_VERSION || '').trim() || null;
+  const suppliedHarnessVersion = String(options['dsh-version'] || process.env.DSH_VERSION || '').trim() || null;
+  const harnessProbe = expectedHarnessVersion && !suppliedHarnessVersion
+    ? await detectDeepSeekHarnessVersion()
+    : { version: suppliedHarnessVersion, source: suppliedHarnessVersion ? (options['dsh-version'] ? 'option' : 'DSH_VERSION') : null, output: null };
+  const actualHarnessVersion = suppliedHarnessVersion || harnessProbe.version;
   const harnessVersionOk = expectedHarnessVersion === null || actualHarnessVersion === expectedHarnessVersion;
   const verificationReceipts = options['run-verification']
     ? await runVerificationCommands(projectRoot, manifest.acceptance_and_verification.verification)
@@ -2253,11 +2671,17 @@ async function commandResumeCheck(options) {
       missing_commands: missingCommands,
       missing_mcp_namespaces: missingMcp,
       missing_environment_variables: envMissing,
+      deferred_environment_variables: environmentRequirements.filter((item) => !item.required_on_receiver),
       deepseek_harness: {
         package: harnessRequirement.package || '@deepseek-ai/dsh',
         expected_version: expectedHarnessVersion,
         actual_version: actualHarnessVersion,
         ok: harnessVersionOk,
+        detected_by: harnessProbe.source,
+        detection_output: harnessProbe.output,
+        required_action: expectedHarnessVersion && !actualHarnessVersion
+          ? `Pass --dsh-version ${expectedHarnessVersion} or make the installed dsh command discoverable without installing or upgrading it.`
+          : null,
         compatibility_evidence: harnessRequirement.evidence || null,
       },
       receipts: verificationReceipts,

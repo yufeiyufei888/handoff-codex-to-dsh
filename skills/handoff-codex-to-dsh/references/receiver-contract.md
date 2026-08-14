@@ -52,6 +52,7 @@ authority.
 | Current task state | `.agent-handoff/manifest.json`, `tasks.json`, `HANDOFF.md` | Trust current files and Git over remembered claims. |
 | Decisions and deferrals | `.agent-handoff/decisions.json`, `deferrals.json` | Preserve deferred and rejected work. |
 | Verification evidence | `.agent-handoff/verification.json`, `acceptance.json` | Keep acceptance layers distinct. |
+| Environment-variable names | `manifest.environment_requirements.environment_variables` | Require resume/build/runtime variables now; keep deploy/cloud-write-only variables deferred unless explicitly marked receiver-required. |
 | Sanitized conversation | `.agent-handoff/transcript.sanitized.md` | Optional evidence; it is not the full raw transcript. |
 | Codex MCP configuration | DSH `cordis.yml` MCP client entries | Convert syntax and never copy secret values. |
 
@@ -146,10 +147,12 @@ Run from the loaded Skill:
 node <skill-root>/scripts/handoff.mjs resume-check --project <project-root> --run-verification
 ```
 
-When `environment_requirements.deepseek_harness.verified_version` is non-null, determine
-the already-running DSH version and add `--dsh-version <actual-version>`. Do not install or
-upgrade DSH during this Gate. Version drift blocks continuation until compatibility is
-accepted again and recorded with fresh evidence.
+When `environment_requirements.deepseek_harness.verified_version` is non-null,
+`resume-check` probes an already installed `dsh` executable first. It does not invoke
+`npx`, install, or upgrade DSH. If the running Harness is not discoverable on `PATH`,
+determine its version from the active installation and add `--dsh-version
+<actual-version>`. Version drift blocks continuation until compatibility is accepted
+again and recorded with fresh evidence.
 
 The current CLI writes `.agent-handoff/receipts/receiver-check.json` and prints a report with
 these decision fields:
@@ -185,7 +188,10 @@ the bounded root and match the handoff by repository/source metadata, never rece
 ### Gate 1: Handoff integrity and privacy
 
 Read `.agent-handoff/manifest.json` first and run `resume-check`. Verify schema,
-required files, hashes, sanitization, and raw boundary. Stop on CLI failure.
+required files, hashes, sanitization, raw boundary, normalized command working
+directories, and environment phases. Stop on CLI failure. Any source or receiver
+`scan_findings` entry is a blocking incomplete-inventory result, even when every listed
+file hash matches.
 
 ### Gate 2: Current-state reconciliation
 
@@ -200,7 +206,9 @@ only relevant curated memory plus the invoked Skill.
 ### Gate 4: Capability readiness
 
 Confirm required Skills, MCP tools, executables, and candidates from
-`project-detection.md`; distinguish missing capability from missing authority.
+`project-detection.md`; distinguish missing capability from missing authority. Do not
+fail local continuation merely because a deploy/cloud-write-only variable is absent;
+surface it as deferred until that phase is explicitly entered.
 
 ### Gate 5: Task and authority
 
@@ -216,8 +224,8 @@ the same turn only when Gates 0-5 and CLI `continuation` pass; otherwise do not 
 
 Report workspace root, branch, HEAD, dirty state, loaded instructions and Skill,
 handoff integrity/privacy, repository mismatches, required capabilities, task status,
-preserved deferrals, exact authorization match if used, next action, and whether the
-receiver continued or stopped.
+preserved deferrals, unreadable-path findings, deferred environment phases, exact
+authorization match if used, next action, and whether the receiver continued or stopped.
 
 Never claim seamless migration merely because files were copied. Claim continuity
 only after the receiver gates pass and the first resumed action is verified at the

@@ -13,9 +13,12 @@ The protocol is Agent-neutral at the file level, while the first adapter is spec
 - Continue web, Android, Flutter, Python, Rust, Go, C/C++, .NET, MATLAB/Simulink, embedded, monorepo, and non-Git projects.
 - Use the original working tree on the same machine, or restore a portable package into a new empty directory on another machine.
 - Preserve dirty Git state, including staged/unstaged changes, renames, deletions, untracked files, and byte-level overlays where conversion would otherwise change files.
+- Stream JSONL cutoff discovery, hashing, archival, and transcript extraction without converting a large session into one V8 string; inspect reports archive-size estimates first.
 - Carry project `AGENTS.md`, curated memory candidates, and compatible Skills into a DSH-discoverable location.
 - Keep `DONE`, `PARTIALLY_DONE`, `NOT_DONE`, `DEFERRED`, and `BLOCKED` tasks evidence-based.
 - Require integrity, path, project, context, capability, state, authorization, and next-task gates before editing.
+- Respect Git exclusions during component discovery and turn non-excluded unreadable subtrees into blocking structured findings instead of process crashes.
+- Normalize root verification working directories and phase environment requirements so deploy-only configuration does not block local continuation.
 - Freeze deferred and out-of-scope work instead of silently reactivating it.
 
 ## Important boundary
@@ -72,6 +75,8 @@ node <skill-root>/scripts/handoff.mjs resume-check  --project <path> [options]
 
 `export` has `same-machine` and `portable` modes. Same-machine export writes `.agent-handoff/` and installs a digest-checked receiver Skill under `.agents/skills/`. Portable export contains a manifest, lock file, project snapshot or Git bundle/overlay, receiver Skill, and curated context. `restore` is dry-run by default and only writes to a new empty directory after `--apply`.
 
+Project-root verification commands should omit `cwd`; legacy `"cwd": "."` is normalized before the manifest is signed. Environment requirements can be phased, for example `{"name":"SITE_URL","required_for":["deploy"]}`. Deploy/cloud-write-only variables remain recorded but do not block an ordinary receiver Gate unless explicitly marked receiver-required. UTF-8 state JSON is accepted with or without a BOM.
+
 ## Receiver flow in DeepSeek Harness
 
 1. Choose the original project directory, or restore the portable bundle into a new empty directory.
@@ -79,6 +84,8 @@ node <skill-root>/scripts/handoff.mjs resume-check  --project <path> [options]
 3. Send `继续这个项目`.
 4. The receiver runs `resume-check`, reports the checkpoint and gate results, and stops on drift, missing capabilities, conflicts, missing choices, or unsafe external actions.
 5. When all required gates pass, it starts the first `PARTIALLY_DONE` or `NOT_DONE` task whose dependencies are complete, then runs the smallest relevant verification.
+
+When the manifest pins an accepted DSH version, `resume-check` probes an already installed `dsh` executable without invoking `npx` or installing anything. Pass `--dsh-version` only when the active installation is not discoverable.
 
 Deferred tasks remain frozen. GitHub pushes, deployments, device actions, dependency installation, MCP credentials, and other external writes still require current DSH permissions and fresh identity/target checks.
 
@@ -103,6 +110,7 @@ Supported task statuses are exactly `DONE`, `PARTIALLY_DONE`, `NOT_DONE`, `DEFER
 - `.env`, tokens, API keys, certificates, cookies, login state, and credentials are excluded from portable payloads.
 - Portable paths are checked for traversal, absolute paths, NULs, Windows reserved names, case-fold collisions, and escaping links.
 - Raw conversation archives stay outside the project handoff and are never auto-loaded into DSH context.
+- Windows ACL hardening verifies files created before hardening as well as a file created afterwards; weak permissions require an explicit option.
 - The receiver never writes a DSH private session database.
 - Existing project policy remains authoritative; handoff metadata does not override current user instructions or DSH permissions.
 
@@ -114,7 +122,7 @@ Run the Node test suite from the repository root:
 node --test skills/handoff-codex-to-dsh/scripts/tests/*.test.mjs
 ```
 
-The tests cover non-Git and Git round trips, staged/unstaged/untracked/binary/rename/delete state, CRLF byte preservation, session cutoff and child-session discovery, secret redaction, manifest tampering, path safety, reserved names, case collisions, submodule/LFS blockers, component detection, deferred-task freezing, exact authorizations, DSH version drift, and Windows command execution.
+The tests cover non-Git and Git round trips, staged/unstaged/untracked/binary/rename/delete state, CRLF byte preservation, a 40 MiB single-line streaming session, cutoff and child-session discovery, secret redaction, Windows ACL readback, unreadable and Git-ignored directories, UTF-8 BOM/Chinese paths, manifest tampering, path safety, reserved names, case collisions, submodule/LFS blockers, component detection, environment phases, deferred-task freezing, exact authorizations, DSH version auto-detection/drift, and Windows command execution.
 
 The Skill itself can be checked with Codex's `quick_validate.py`. A successful local build also runs `node --check` on the CLI and validates both v1 JSON schemas.
 
@@ -138,6 +146,8 @@ skills/handoff-codex-to-dsh/
 ## Status
 
 Protocol and CLI v1 are implemented and tested locally. DeepSeek Harness remains a Developer Preview, so re-run the receiver compatibility gate when its version or MCP configuration changes. Native DSH Web acceptance is intentionally separate from the local package tests.
+
+Repeated v1 exports still create independent source-private raw snapshots. Content-addressed reuse, automatic garbage collection, and atomic replacement of an active handoff are not implemented yet. Inspect the reported byte estimate first and never delete an older archive without explicit authorization and hash-based coverage evidence.
 
 ## License
 

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   writeFile,
 } from 'node:fs/promises'
@@ -162,12 +164,258 @@ test('a verified DeepSeek Harness version must match at the receiver Gate', asyn
     expected_version: '0.1.0-test',
     actual_version: '0.2.0-test',
     ok: false,
+    detected_by: 'option',
+    detection_output: null,
+    required_action: null,
     compatibility_evidence: 'Isolated forward acceptance fixture passed.',
   })
 
   const matched = await runJsonCli(['resume-check', '--project', ctx.project, '--dsh-version', '0.1.0-test'])
   assert.equal(findGate(matched, 'G8_REQUIRED_COMMANDS').deepseek_harness.ok, true)
   assert.equal(matched.ok, true)
+})
+
+test('root verification cwd is normalized before receiver execution', async (t) => {
+  const ctx = await createContext(t, 'root cwd normalization ')
+  const state = baseState({
+    verification: [{
+      id: 'root-node-version',
+      layer: 'static',
+      command: [process.execPath, '--version'],
+      cwd: '.',
+      expected_exit: 0,
+      safe_auto: true,
+      network: false,
+      external_write: false,
+      required_on_receiver: true,
+    }],
+  })
+  const exported = await exportSameMachine(ctx, state)
+  assert.equal(exported.receiver_preflight.ok, true)
+  assert.equal(exported.receiver_preflight.verification[0].cwd, null)
+
+  const manifest = JSON.parse(await readFile(path.join(ctx.project, '.agent-handoff', 'manifest.json'), 'utf8'))
+  assert.equal(Object.hasOwn(manifest.acceptance_and_verification.verification[0], 'cwd'), false)
+
+  const resumed = await runJsonCli(['resume-check', '--project', ctx.project, '--run-verification'])
+  const gate = findGate(resumed, 'G8_REQUIRED_COMMANDS')
+  assert.equal(gate.ok, true)
+  assert.equal(gate.receipts.find((item) => item.id === 'root-node-version')?.status, 'passed')
+})
+
+test('export accepts a PowerShell 5.1 style UTF-8 BOM state file with Chinese paths', async (t) => {
+  const ctx = await createContext(t, 'utf8 bom state ')
+  const chinesePath = '资料/交接说明.md'
+  await mkdir(path.join(ctx.project, '资料'), { recursive: true })
+  await writeFile(path.join(ctx.project, chinesePath), '# 当前进度\n', 'utf8')
+  const state = baseState({
+    objective: '继续维护中文项目',
+    tasks: [
+      {
+        id: 'chinese-baseline',
+        title: '确认中文交接文件',
+        status: 'DONE',
+        dependencies: [],
+        evidence: [{ kind: 'file', path: chinesePath, ref: '中文交接文件已存在' }],
+        next_step: null,
+        validation: [],
+      },
+      {
+        id: 'continue-chinese-project',
+        title: '继续中文项目',
+        status: 'NOT_DONE',
+        dependencies: ['chinese-baseline'],
+        evidence: [{ kind: 'user', ref: '用户要求继续项目' }],
+        next_step: '完成下一个本地增量',
+        validation: [],
+      },
+    ],
+  })
+  await writeFile(ctx.state, `\uFEFF${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  const exported = await runJsonCli([
+    'export', '--project', ctx.project,
+    '--state', ctx.state,
+    '--mode', 'same-machine',
+    '--no-session',
+  ])
+  assert.equal(exported.next_task_id, 'continue-chinese-project')
+  assert.match(await readFile(path.join(ctx.project, '.agent-handoff', 'HANDOFF.md'), 'utf8'), /继续维护中文项目/)
+})
+
+test('deploy-only environment variables do not block local resume, while resume variables do', async (t) => {
+  const deployOnly = await createContext(t, 'deploy env phase ')
+  const deployVariable = 'HANDOFF_DEPLOY_ONLY_MISSING_41C2'
+  const deployState = baseState({
+    environment_requirements: {
+      commands: [],
+      environment_variables: [{ name: deployVariable, required_for: ['deploy'] }],
+      mcp_namespaces: [],
+    },
+  })
+  const exported = await exportSameMachine(deployOnly, deployState)
+  assert.equal(exported.receiver_preflight.environment_variables[0].required_on_receiver, false)
+  const deployResume = await runJsonCli(
+    ['resume-check', '--project', deployOnly.project],
+    { env: { [deployVariable]: undefined } },
+  )
+  const deployGate = findGate(deployResume, 'G8_REQUIRED_COMMANDS')
+  assert.deepEqual(deployGate.missing_environment_variables, [])
+  assert.equal(deployGate.deferred_environment_variables[0].name, deployVariable)
+
+  const requiredNow = await createContext(t, 'resume env phase ')
+  const resumeVariable = 'HANDOFF_RESUME_REQUIRED_MISSING_41C2'
+  await exportSameMachine(requiredNow, baseState({
+    environment_requirements: {
+      commands: [],
+      environment_variables: [{ name: resumeVariable, required_for: ['resume'] }],
+      mcp_namespaces: [],
+    },
+  }))
+  const missingResult = await runCli(
+    ['resume-check', '--project', requiredNow.project],
+    { env: { [resumeVariable]: undefined } },
+  )
+  assert.equal(missingResult.code, 2)
+  const requiredGate = findGate(parseJson(missingResult.stdout), 'G8_REQUIRED_COMMANDS')
+  assert.deepEqual(requiredGate.missing_environment_variables, [resumeVariable])
+})
+
+test('receiver auto-detects an installed DeepSeek Harness version without invoking npx', async (t) => {
+  const ctx = await createContext(t, 'dsh version auto detect ')
+  const expectedVersion = '0.1.0-fixture'
+  const fakeBin = path.join(ctx.root, 'fake-bin')
+  await mkdir(fakeBin, { recursive: true })
+  const shim = process.platform === 'win32' ? path.join(fakeBin, 'dsh.cmd') : path.join(fakeBin, 'dsh')
+  const shimText = process.platform === 'win32'
+    ? `@echo off\r\necho @deepseek-ai/dsh ${expectedVersion}\r\n`
+    : `#!/bin/sh\nprintf '%s\\n' '@deepseek-ai/dsh ${expectedVersion}'\n`
+  await writeFile(shim, shimText, 'utf8')
+  if (process.platform !== 'win32') await chmod(shim, 0o700)
+
+  await exportSameMachine(ctx, baseState({
+    environment_requirements: {
+      commands: [],
+      environment_variables: [],
+      mcp_namespaces: [],
+      deepseek_harness: {
+        package: '@deepseek-ai/dsh',
+        verified_version: expectedVersion,
+        verified_at: '2026-08-14T00:00:00.000Z',
+        evidence: 'Fixture receiver acceptance passed.',
+      },
+    },
+  }))
+
+  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') || 'PATH'
+  const pathValue = `${fakeBin}${path.delimiter}${process.env[pathKey] || ''}`
+  const resumed = await runJsonCli(
+    ['resume-check', '--project', ctx.project],
+    { env: { PATH: pathValue, Path: pathValue } },
+  )
+  const harness = findGate(resumed, 'G8_REQUIRED_COMMANDS').deepseek_harness
+  assert.equal(harness.ok, true)
+  assert.equal(harness.actual_version, expectedVersion)
+  assert.match(harness.detected_by, /^dsh(?:\.cmd)?$/)
+})
+
+test('an unreadable project subtree is reported and blocks export before any handoff write', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const ctx = await createContext(t, 'unreadable project subtree ')
+  const locked = path.join(ctx.project, 'locked-runtime')
+  await mkdir(locked, { recursive: true })
+  await writeFile(path.join(locked, 'runtime.txt'), 'fixture\n', 'utf8')
+  const identity = await runExternal('whoami.exe', ['/user', '/fo', 'csv', '/nh'])
+  const sid = identity.stdout.match(/S-\d-(?:\d+-)+\d+/)?.[0]
+  if (!sid) return t.skip('current Windows SID is unavailable')
+
+  const grant = await runExternal('icacls.exe', [locked, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`, '/T', '/C'])
+  if (grant.code !== 0) return t.skip(`unable to prepare ACL fixture: ${grant.stderr}`)
+  const denied = await runExternal('icacls.exe', [locked, '/deny', `*${sid}:(OI)(CI)RX`, '/T', '/C'])
+  if (denied.code !== 0) return t.skip(`unable to deny ACL fixture reads: ${denied.stderr}`)
+
+  try {
+    let reproduced = false
+    try {
+      await readdir(locked)
+    } catch {
+      reproduced = true
+    }
+    if (!reproduced) return t.skip('the current Windows token bypasses the deny-read fixture')
+
+    const inspected = await inspectProject(ctx.project, ctx.root)
+    assert.equal(inspected.scan_findings.some((item) => item.path === 'locked-runtime' && item.operation === 'readdir'), true)
+
+    await writeState(ctx.state, baseState())
+    const result = await runCli([
+      'export', '--project', ctx.project,
+      '--state', ctx.state,
+      '--mode', 'same-machine',
+      '--no-session',
+    ])
+    assert.equal(result.code, 1)
+    const failure = parseJson(result.stderr)
+    assert.equal(failure.code, 'PROJECT_SCAN_INCOMPLETE')
+    assert.equal(await exists(path.join(ctx.project, '.agent-handoff')), false)
+    assert.equal(await exists(path.join(ctx.project, '.agents', 'skills', 'handoff-codex-to-dsh')), false)
+  } finally {
+    await runExternal('icacls.exe', [locked, '/remove:d', `*${sid}`, '/T', '/C'])
+    await runExternal('icacls.exe', [locked, '/inheritance:e', '/grant:r', `*${sid}:(OI)(CI)F`, '/T', '/C'])
+  }
+})
+
+test('a Git-ignored unreadable runtime subtree is excluded from component detection', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const ctx = await createContext(t, 'ignored unreadable subtree ')
+  await writeFile(path.join(ctx.project, '.gitignore'), 'locked-runtime/\n', 'utf8')
+  for (const args of [
+    ['-C', ctx.project, 'init'],
+    ['-C', ctx.project, 'config', 'user.name', 'Handoff Fixture'],
+    ['-C', ctx.project, 'config', 'user.email', 'handoff-fixture@example.invalid'],
+    ['-C', ctx.project, 'add', '.gitignore', 'index.html'],
+    ['-C', ctx.project, 'commit', '-m', 'fixture baseline'],
+  ]) {
+    const result = await runExternal('git', args)
+    assert.equal(result.code, 0, `git fixture command failed: git ${args.join(' ')}\n${result.stderr}`)
+  }
+
+  const locked = path.join(ctx.project, 'locked-runtime')
+  await mkdir(locked, { recursive: true })
+  await writeFile(path.join(locked, 'runtime.txt'), 'ignored fixture\n', 'utf8')
+  const identity = await runExternal('whoami.exe', ['/user', '/fo', 'csv', '/nh'])
+  const sid = identity.stdout.match(/S-\d-(?:\d+-)+\d+/)?.[0]
+  if (!sid) return t.skip('current Windows SID is unavailable')
+  const grant = await runExternal('icacls.exe', [locked, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`, '/T', '/C'])
+  if (grant.code !== 0) return t.skip(`unable to prepare ACL fixture: ${grant.stderr}`)
+  const denied = await runExternal('icacls.exe', [locked, '/deny', `*${sid}:(OI)(CI)RX`, '/T', '/C'])
+  if (denied.code !== 0) return t.skip(`unable to deny ACL fixture reads: ${denied.stderr}`)
+
+  try {
+    let reproduced = false
+    try {
+      await readdir(locked)
+    } catch {
+      reproduced = true
+    }
+    if (!reproduced) return t.skip('the current Windows token bypasses the deny-read fixture')
+
+    const inspected = await inspectProject(ctx.project, ctx.root)
+    assert.deepEqual(inspected.scan_findings, [])
+    assert.equal(componentAt(inspected, '.').kinds.includes('static-web'), true)
+
+    await writeState(ctx.state, baseState())
+    const exported = await runJsonCli([
+      'export', '--project', ctx.project,
+      '--state', ctx.state,
+      '--mode', 'same-machine',
+      '--no-session',
+    ])
+    assert.equal(exported.receiver_preflight.project_scan_findings.length, 0)
+  } finally {
+    await runExternal('icacls.exe', [locked, '/remove:d', `*${sid}`, '/T', '/C'])
+    await runExternal('icacls.exe', [locked, '/inheritance:e', '/grant:r', `*${sid}:(OI)(CI)F`, '/T', '/C'])
+  }
 })
 
 test('DEFERRED stays frozen and next task selection requires DONE dependencies', async (t) => {
@@ -664,6 +912,27 @@ function runCli(args, { env = {} } = {}) {
       if (timedOut) reject(new Error(`CLI timed out: ${args.join(' ')}`))
       else resolve(result)
     })
+  })
+}
+
+function runExternal(command, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const stdout = []
+    const stderr = []
+    child.stdout.on('data', (chunk) => stdout.push(chunk))
+    child.stderr.on('data', (chunk) => stderr.push(chunk))
+    child.once('error', reject)
+    child.once('close', (code, signal) => resolve({
+      code: code ?? -1,
+      signal,
+      stdout: Buffer.concat(stdout).toString('utf8'),
+      stderr: Buffer.concat(stderr).toString('utf8'),
+    }))
   })
 }
 

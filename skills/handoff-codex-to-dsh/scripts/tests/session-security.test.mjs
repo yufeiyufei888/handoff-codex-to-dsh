@@ -119,6 +119,83 @@ test('cuts JSONL at the last complete line and recursively archives child and su
   assert.match(transcript, /\[REDACTED(?::[^\]]+)?\]/)
 })
 
+test('streams a large JSONL cutoff and omits an oversized transcript line without losing later messages', async (t) => {
+  const fixture = await makeFixture(t, 'handoff large jsonl ')
+  const ctx = await createBaseContext(fixture, 'large-jsonl')
+  const rowsBefore = [
+    JSON.stringify({
+      timestamp: '2026-08-14T00:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: 'test-large-streaming-session', cwd: ctx.project, source: 'test' },
+    }),
+    JSON.stringify({
+      timestamp: '2026-08-14T00:00:01.000Z',
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', text: '请继续这个大型会话。' },
+    }),
+  ]
+  const oversizedPrefix = Buffer.from('{"type":"response_item","payload":{"type":"message","role":"assistant","text":"OVERSIZED-START-', 'utf8')
+  const oversizedBody = Buffer.alloc(40 * 1024 * 1024, 0x78)
+  const oversizedSuffix = Buffer.from('"}}\n', 'utf8')
+  const finalLine = Buffer.from(`${JSON.stringify({
+    timestamp: '2026-08-14T00:00:03.000Z',
+    type: 'response_item',
+    payload: { type: 'message', role: 'assistant', text: '大行之后的有效消息仍然可读。' },
+  })}\n`, 'utf8')
+  const complete = Buffer.concat([
+    Buffer.from(`${rowsBefore.join('\n')}\n`, 'utf8'),
+    oversizedPrefix,
+    oversizedBody,
+    oversizedSuffix,
+    finalLine,
+  ])
+  const incomplete = Buffer.from('{"type":"response_item","payload":{"role":"user","text":"unfinished"', 'utf8')
+  await mkdir(path.dirname(ctx.session), { recursive: true })
+  await writeFile(ctx.session, Buffer.concat([complete, incomplete]))
+
+  const result = await runCli(exportArgs(ctx), { env: { NODE_OPTIONS: '--max-old-space-size=64' } })
+  assert.equal(result.code, 0, `streaming export failed:\n${result.stderr}\n${result.stdout}`)
+  const exported = parseJson(result.stdout)
+  const rawIndex = JSON.parse(await readFile(path.join(exported.raw_archive, 'raw-index.json'), 'utf8'))
+  const primary = rawIndex.files.find((item) => item.relation === 'primary')
+  assert.ok(primary)
+  const archived = await readFile(path.join(exported.raw_archive, primary.file))
+  assert.equal(archived.length, complete.length)
+  assert.equal(primary.cutoff_bytes, complete.length)
+  assert.equal(primary.sha256, sha256Buffer(complete))
+  assert.deepEqual(archived, complete)
+
+  const manifest = JSON.parse(await readFile(path.join(ctx.bundle, 'manifest.json'), 'utf8'))
+  assert.ok(manifest.transcript_and_raw_archive.redaction_findings.includes('oversized-jsonl-line-omitted'))
+  assert.equal(manifest.transcript_and_raw_archive.sanitized_message_count, 2)
+  const transcript = await readFile(path.join(ctx.bundle, 'transcript.sanitized.md'), 'utf8')
+  assert.match(transcript, /请继续这个大型会话/)
+  assert.match(transcript, /大行之后的有效消息仍然可读/)
+  assert.equal(transcript.includes('OVERSIZED-START'), false)
+  assert.equal(transcript.includes('unfinished'), false)
+})
+
+test('private raw ACL hardening preserves readback of files that existed before hardening', async (t) => {
+  const fixture = await makeFixture(t, 'handoff private acl ')
+  const ctx = await createBaseContext(fixture, 'strong-acl')
+  const source = await writeSession(ctx.session, {
+    id: 'test-private-acl-session',
+    cwd: ctx.project,
+    messages: [{ role: 'user', text: 'Archive this session privately.' }],
+  })
+  const args = exportArgs(ctx).filter((item) => item !== '--allow-weak-private-archive')
+  const result = await runCli(args)
+  assert.equal(result.code, 0, `strong private archive failed:\n${result.stderr}\n${result.stdout}`)
+  const exported = parseJson(result.stdout)
+  const rawIndexPath = path.join(exported.raw_archive, 'raw-index.json')
+  const rawIndex = JSON.parse(await readFile(rawIndexPath, 'utf8'))
+  assert.equal(rawIndex.acl.attempted, true)
+  assert.equal(rawIndex.acl.ok, true)
+  const primary = rawIndex.files.find((item) => item.relation === 'primary')
+  assert.ok(primary)
+  assert.deepEqual(await readFile(path.join(exported.raw_archive, primary.file)), source.complete)
+})
+
 test('enforces lock root_digest and rejects payload files absent from the lock', async (t) => {
   const fixture = await makeFixture(t, 'handoff lock security ')
   const ctx = await createBaseContext(fixture, 'lock')
@@ -346,16 +423,16 @@ async function makeFixture(t, prefix) {
   return root
 }
 
-async function runJsonCli(args) {
-  const result = await runCli(args)
+async function runJsonCli(args, options) {
+  const result = await runCli(args, options)
   assert.equal(result.code, 0, `CLI failed (${args.join(' ')}):\n${result.stderr}\n${result.stdout}`)
   return parseJson(result.stdout)
 }
 
-async function runCli(args) {
+async function runCli(args, { env = {} } = {}) {
   return runProcess(process.execPath, [CLI, ...args], {
     cwd: path.dirname(CLI),
-    env: { ...process.env, USERDOMAIN: '', USERNAME: '' },
+    env: { ...process.env, USERDOMAIN: '', USERNAME: '', ...env },
   })
 }
 

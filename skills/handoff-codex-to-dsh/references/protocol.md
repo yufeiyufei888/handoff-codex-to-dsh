@@ -76,7 +76,10 @@ fixed cutoff into a private plaintext archive on the source machine. That archiv
 - is outside `.agent-handoff` and outside the portable directory;
 - uses owner-only permissions or a Windows ACL where supported;
 - has a local index containing byte counts and SHA-256 digests;
-- is verified by reading the copied bytes and recomputing their digests; and
+- is copied and hashed in bounded chunks rather than loading the full JSONL into a V8 string;
+- is verified by reading the copied bytes and recomputing their digests;
+- applies the owner ACL to files that already existed before hardening and proves both
+  pre-hardening and post-hardening files remain readable; and
 - is never placed in model context.
 
 The manifest carries only non-secret coverage metadata and digests for this archive;
@@ -84,25 +87,39 @@ it does not disclose the source-private absolute location. `included_in_portable
 MUST be `false`. Moving the full record off the source machine is a separate, explicit
 user operation outside v1.
 
+`inspect.session_summary` reports candidate counts and byte totals before export. A v1
+re-export creates a distinct raw snapshot; it does not promise content-addressed reuse or
+automatic garbage collection. Disclose the expected disk cost and never delete an older
+private archive without an explicit, verified target selection.
+
 ## 3. Source workflow
 
-1. Resolve the project root, then select the Codex session by explicit path or ID. If
+1. Resolve the project root and complete a bounded readability traversal. Record each
+   unreadable directory as a relative `scan_finding`. A normal export MUST stop before
+   writing the package, raw archive, or receiver Skill if any finding remains. An explicit
+   diagnostic override MAY create a blocked handoff but MUST NOT mark it ready.
+2. Select the Codex session by explicit path or ID. If
    omitted, accept only one exact-cwd match; never silently choose the newest session.
-2. Freeze each selected JSONL at its final complete line before export work begins.
+3. Freeze each selected JSONL at its final complete line before export work begins.
    Record byte cutoff, SHA-256, relationship, and whether the file stayed stable while read.
-3. Include confirmed descendants by recursively following parent IDs from the primary session.
+4. Include confirmed descendants by recursively following parent IDs from the primary session.
    Record unavailable related records as limitations rather than claiming completeness.
-4. Write the source-only full record and verify its local index.
-5. Produce `transcript.sanitized.md` from visible user and assistant messages. Remove
+5. Write the source-only full record and verify its local index and effective access.
+6. Produce `transcript.sanitized.md` from visible user and assistant messages. Remove
    credentials and user-home paths; do not copy system prompts or full tool payloads.
-6. Inspect current files without normalizing or discarding dirty, staged, untracked,
+   Omit an individual oversized or malformed JSONL line with an explicit finding, then
+   continue processing later complete lines.
+7. Inspect current files without normalizing or discarding dirty, staged, untracked,
    renamed, deleted, symlink, submodule, or LFS state.
-7. Detect project components, verification commands, instructions, memory candidates,
+8. Detect project components, verification commands, instructions, memory candidates,
    Skills, decisions, deferrals, tasks, dependencies, and acceptance criteria.
-8. Validate that every task has evidence and choose only the first dependency-ready
+9. Validate that every task has evidence and choose only the first dependency-ready
    `PARTIALLY_DONE` or `NOT_DONE` task as the continuation candidate.
-9. Write `manifest.json`, then `manifest.lock.json`, and verify both.
-10. For `portable`, run the restore dry-run and keep actual restore parity covered by the
+10. Normalize receiver semantics before signing: project-root verification commands omit
+    `cwd` (legacy `.` becomes root), every other `cwd` is a safe relative path, and every
+    environment-variable requirement has an explicit receiver phase decision. Write
+    `manifest.json`, then `manifest.lock.json`, and verify hashes plus this semantic preflight.
+11. For `portable`, run the restore dry-run and keep actual restore parity covered by the
     integration suite; the receiver still performs an actual restore into a new directory.
     For `same-machine`, compare the recorded index with the current project.
 
@@ -113,6 +130,11 @@ one or more kinds, evidence paths, and confidence. Detectors SHOULD cover Node/w
 Python, Rust, Go, JVM/Android, .NET, C/C++, PHP, Ruby, Dart/Flutter, Swift/Xcode,
 MATLAB/Simulink, static web, and monorepos. If no detector matches, create a `generic`
 root component; generic projects still receive file and static checks.
+
+Traversal failures are data. The detector MUST catch directory-read failures such as
+`EACCES` or `EPERM`, report the relative path, operation, and error code, and continue far
+enough to produce diagnostics. It MUST NOT silently omit the subtree or claim a complete
+component graph. Source and receiver scans both require zero findings for a ready handoff.
 
 Command discovery precedence is: current user instruction, a command successfully run
 in the source task, project instruction or CI file, component manifest script, then an
@@ -160,6 +182,13 @@ declared task. A ready next task has status `PARTIALLY_DONE` or `NOT_DONE`, a no
 `next_step`, and only `DONE` dependencies. Required Skills must have a receiver-usable
 copy; a same-name Skill is reusable only when its digest matches.
 
+An environment-variable requirement is either a legacy name string (receiver-required)
+or a normalized object with `name`, `required_for`, `required_on_receiver`, `secret`, and
+optional `description`. `required_for` uses only `resume`, `verification`, `build`,
+`runtime`, `deploy`, and `cloud-write`. If an input object omits `required_on_receiver`,
+the producer derives `true` for the first four phases and `false` for deploy/cloud-write-only
+requirements. Values never enter the manifest.
+
 ## 6. Integrity
 
 All digests are lowercase SHA-256 hex. Manifest canonicalization recursively sorts
@@ -178,6 +207,9 @@ than duplicated in `files`. The source-only full record is not a portable payloa
 is not part of the portable root digest. Verification MUST recompute `root_digest`,
 compare the actual payload set with the lock set, and reject missing or unlisted payload
 files. Verify schema and safe paths before opening or writing any payload path.
+Package verification MUST also execute the receiver semantic preflight over verification
+working directories and environment phases. A package that hashes correctly but cannot be
+interpreted by the receiver is not deliverable.
 
 ## 7. Receiver Gates
 
@@ -189,8 +221,8 @@ The receiver evaluates these Gates before editing:
 - `G4_WORKTREE_PARITY`: HEAD, status, files, modes, links, and deletions match the record.
 - `G5_CONTEXT_MAPPING`: project instructions and curated memory mappings are unambiguous.
 - `G6_REQUIRED_SKILLS_COMPATIBLE`: every required Skill is discoverable and usable.
-- `G7_PROJECT_REDETECTION`: receiver detection agrees or documented drift is reconciled.
-- `G8_REQUIRED_COMMANDS`: required runtimes, accepted DSH version, MCP tools, and safe checks are available.
+- `G7_PROJECT_REDETECTION`: receiver detection agrees, and both source and receiver have zero unreadable-path findings.
+- `G8_REQUIRED_COMMANDS`: receiver-phase variables, required runtimes, accepted DSH version, MCP tools, and safe checks are available; deploy-only variables remain deferred.
 - `G9_STATE_RECONCILIATION`: task claims, deferrals, limitations, and authority match current state.
 - `G10_NEXT_TASK_ACTIONABLE`: the selected task exists, is in scope, and has satisfied dependencies.
 

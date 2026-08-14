@@ -29,6 +29,8 @@ Run:
 node <skill-root>/scripts/handoff.mjs inspect --project <project-path>
 ```
 
+Require `scan_findings` to be empty before a resumable export. An unreadable subtree is a project-state finding, not a reason to crash: fix its ACL/permissions first. `--allow-unreadable` is only for producing a blocked diagnostic handoff, never a green handoff. Use `session_summary.total_bytes` to disclose the source-private archive size before copying a large history.
+
 Read `references/project-detection.md` when component boundaries or verification commands are unclear.
 
 Select the source session precisely:
@@ -42,6 +44,7 @@ Inspect the current working tree, project instructions, active task evidence, re
 ### 2. Build structured state
 
 Create a temporary JSON state file outside the project handoff directory. Follow `references/state-input-v1.schema.json` and `references/protocol.md`. The separate `references/handoff-v1.schema.json` describes the exported `manifest.json`.
+The CLI accepts UTF-8 JSON with or without a BOM; on Windows PowerShell 5.1, do not use an ANSI/default-encoding writer for Chinese paths.
 
 Use only these task statuses:
 
@@ -92,7 +95,13 @@ Do not copy an entire Codex memory tree. Preserve the repository's existing `AGE
 
 Detect `AGENTS.override.md`. Translate its still-applicable local rules into an `AGENTS.local.md` candidate or record an explicit compatibility conflict; do not silently assume DSH loads Codex override semantics.
 
-List environment-variable names only. Never include values, `.env` files, tokens, cookies, certificates, login state, or secret-bearing MCP configuration.
+List environment-variable names only. Never include values, `.env` files, tokens, cookies, certificates, login state, or secret-bearing MCP configuration. Prefer structured requirements so deploy-only configuration does not block local continuation:
+
+```json
+{"name":"SITE_URL","required_for":["deploy"]}
+```
+
+`required_for` is one or more of `resume`, `verification`, `build`, `runtime`, `deploy`, or `cloud-write`. When `required_on_receiver` is omitted, only the first four phases block the resume Gate; set the boolean explicitly to override that derivation. For verification commands, omit `cwd` for the project root; legacy `"cwd": "."` is normalized to the root before export.
 
 ### 3. Export one transport
 
@@ -132,6 +141,7 @@ Export is complete only when:
 
 - the intended session and cutoff are explicit;
 - `verify.ok` is true;
+- `receiver_preflight.ok` is true and its normalized command working directories and environment phases are correct;
 - the first non-deferred unfinished task is evidenced and actionable;
 - every included/excluded project component is classified;
 - required Skills have compatibility verdicts;
@@ -172,7 +182,7 @@ From the selected project, run:
 node <skill-root>/scripts/handoff.mjs resume-check --project <project-path> --run-verification
 ```
 
-If the manifest records a previously accepted DeepSeek Harness version, determine the current runtime version without installing or updating it and pass `--dsh-version <actual-version>`. A mismatch is a blocking compatibility drift and requires the forward acceptance test to be rerun.
+If the manifest records a previously accepted DeepSeek Harness version, `resume-check` first probes an already installed `dsh` command without invoking `npx`, installing, or updating anything. If that command is not discoverable, determine the running version and pass `--dsh-version <actual-version>`. A mismatch is a blocking compatibility drift and requires the forward acceptance test to be rerun.
 
 If required MCP namespaces are already present, pass their exact names:
 

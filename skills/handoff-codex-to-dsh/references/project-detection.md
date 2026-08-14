@@ -31,7 +31,7 @@ the matrix.
 Choose the starting path in this priority order:
 
 1. Explicit user-provided project path.
-2. Validated `.handoff/manifest.json` project path.
+2. Validated `.agent-handoff/manifest.json` project path.
 3. Source Codex session `cwd` that matches the current workspace.
 4. The DSH-selected workspace directory.
 
@@ -49,6 +49,12 @@ Exclude generated and dependency trees, including:
 .git, node_modules, vendor, .venv, venv, __pycache__, .next, .nuxt, .svelte-kit,
 dist, build, out, target, coverage, .cache, .turbo, .nx, bin, obj
 ```
+
+Exclusion is not permission-error suppression. When a directory that is inside the
+bounded scan cannot be listed, record `path`, `operation`, and the OS error code in
+`scan_findings`. Continue only to produce diagnostics. A normal export or receiver
+Gate requires an empty findings list; fix the ACL/permissions or explicitly produce a
+blocked diagnostic handoff. Never silently reinterpret an unreadable subtree as absent.
 
 ## Phase 2: Detect workspace topology
 
@@ -122,6 +128,8 @@ report the conflict. Do not delete or regenerate lockfiles during detection.
 
 On Windows, use the executable form required by the active shell, such as `npm.cmd` or
 `npx.cmd`, while preserving the repository's selected package manager and script.
+Pass executables and arguments as arrays. Command shims and working directories may
+contain spaces; test that exact path instead of reconstructing a shell string.
 
 ## Command candidate priority
 
@@ -165,6 +173,11 @@ exact command and source line/field
 last recorded outcome/timestamp and confidence
 side effects and prerequisites
 ```
+
+Represent the project root by omitting `cwd`; legacy `cwd: "."` is accepted only as an
+input alias and is normalized away before signing. Every non-root working directory is
+a safe project-relative path. Export must execute the receiver semantic preflight so a
+hash-valid manifest cannot carry an unusable working directory.
 
 Apply these constraints:
 
